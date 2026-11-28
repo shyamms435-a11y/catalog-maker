@@ -226,6 +226,18 @@ export const ShyamJrDrawer: React.FC<ShyamJrDrawerProps> = ({
                     <div className="whitespace-pre-wrap break-words">{msg.text}</div>
                   )}
 
+                  {msg.isError && msg.retryPrompt && (
+                    <button
+                      type="button"
+                      disabled={isThinking}
+                      onClick={() => onSendMessage(msg.retryPrompt!)}
+                      className="mt-2 inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white hover:bg-red-100 text-red-800 border border-red-200 text-[11.5px] font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Try again</span>
+                    </button>
+                  )}
+
                   {msg.actionResults && msg.actionResults.length > 0 && (
                     <div className="mt-2 pt-2 border-t border-slate-100 space-y-1.5">
                       {msg.actionResults.map((res, idx) => (

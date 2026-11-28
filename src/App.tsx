@@ -664,11 +664,24 @@ export default function App() {
       };
 
       try {
+        const historyPayload = nextHistory
+          .filter((m) => !m.isError)
+          .map((m) => {
+            const summaryLine =
+              m.actionResults && m.actionResults.length > 0
+                ? `\n[Actions taken: ${m.actionResults.map((r) => r.summary).join('; ')}]`
+                : '';
+            return {
+              role: m.role,
+              text: `${m.text}${summaryLine}`.trim(),
+            };
+          });
+
         const res = await fetch('/api/shyam-jr', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            messages: nextHistory.map((m) => ({ role: m.role, text: m.text })),
+            messages: historyPayload,
             catalogContext,
           }),
         });
@@ -725,7 +738,14 @@ export default function App() {
           if (exec.sideEffects.exportFormat === 'pdf') {
             setTimeout(() => window.print(), 180);
           } else if (exec.sideEffects.exportFormat === 'excel') {
-            handleExportExcel();
+            const listToExport = exec.mutated ? exec.nextProducts : products;
+            if (listToExport.length > 0) {
+              exportCatalogToExcel(listToExport)
+                .then(() => pushToast('Exported updated catalog to Excel (.xlsx).', 'success'))
+                .catch(() => pushToast('Could not export catalog workbook.', 'error'));
+            } else {
+              pushToast('Add at least one product before exporting to Excel.', 'warning');
+            }
           }
 
           if (!replyText) {
@@ -758,6 +778,7 @@ export default function App() {
             text: msg,
             timestamp: Date.now(),
             isError: true,
+            retryPrompt: text,
           },
         ]);
       } finally {
@@ -775,7 +796,7 @@ export default function App() {
       orderedCategories,
       categoryCounts,
       handleLoadSample,
-      handleExportExcel,
+      pushToast,
     ],
   );
 

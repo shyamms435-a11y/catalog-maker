@@ -1,13 +1,10 @@
 import 'dotenv/config';
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import {
-  FunctionDeclaration,
-  GoogleGenAI,
-  ThinkingLevel,
-  Type,
-} from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import type { FunctionDeclaration } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -370,7 +367,7 @@ async function startServer() {
       };
 
       const rawMessages = Array.isArray(body?.messages) ? body.messages : [];
-      const sanitized = rawMessages
+      const filtered = rawMessages
         .filter(
           (m) =>
             m &&
@@ -380,25 +377,76 @@ async function startServer() {
         )
         .slice(-16);
 
-      if (sanitized.length === 0) {
+      // Ensure conversation starts with a user message and strictly alternates user/model
+      const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+      for (const m of filtered) {
+        const role: 'user' | 'model' = m.role === 'assistant' ? 'model' : 'user';
+        const text = m.text.trim();
+        if (contents.length === 0 && role === 'model') continue;
+        const prev = contents[contents.length - 1];
+        if (prev && prev.role === role) {
+          prev.parts[0].text = `${prev.parts[0].text}\n\n${text}`;
+        } else {
+          contents.push({ role, parts: [{ text }] });
+        }
+      }
+
+      if (contents.length === 0) {
         res.status(400).json({ error: 'Please enter a message for Shyam Jr.' });
         return;
       }
 
-      const contents = sanitized.map((m) => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.text.trim() }],
-      }));
+      const systemInstruction = buildSystemInstruction(body.catalogContext);
 
-      const response = await ai.models.generateContent({
-        model: MODEL_NAME,
-        contents,
-        config: {
-          systemInstruction: buildSystemInstruction(body.catalogContext),
-          tools: [{ functionDeclarations: SHYAM_JR_TOOLS }],
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      });
+      const callModelWithRetry = async () => {
+        let lastErr: unknown;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const resp = await ai.models.generateContent({
+              model: MODEL_NAME,
+              contents,
+              config: {
+                systemInstruction,
+                tools: [{ functionDeclarations: SHYAM_JR_TOOLS }],
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              },
+            });
+
+            const finishReason = resp.candidates?.[0]?.finishReason;
+            const hasCalls = (resp.functionCalls?.length ?? 0) > 0;
+            const hasText = Boolean((resp.text ?? '').trim());
+
+            if (!hasCalls && !hasText && attempt < 2) {
+              console.warn(
+                `[Shyam Jr] Empty response on attempt ${attempt + 1} (finishReason=${String(finishReason)}), retrying...`,
+              );
+              await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+              continue;
+            }
+            return resp;
+          } catch (err: unknown) {
+            lastErr = err;
+            const msg = err instanceof Error ? err.message : String(err);
+            const isRetryable =
+              msg.includes('503') ||
+              msg.includes('500') ||
+              msg.includes('502') ||
+              msg.includes('504') ||
+              msg.includes('UNAVAILABLE') ||
+              msg.includes('INTERNAL') ||
+              msg.includes('overloaded') ||
+              msg.includes('ECONNRESET') ||
+              msg.includes('fetch failed');
+            if (!isRetryable || attempt === 2) {
+              throw err;
+            }
+            await new Promise((r) => setTimeout(r, 700 * Math.pow(2, attempt)));
+          }
+        }
+        throw lastErr;
+      };
+
+      const response = await callModelWithRetry();
 
       const functionCalls = response.functionCalls ?? [];
       const actions = functionCalls
@@ -416,17 +464,28 @@ async function startServer() {
       });
     } catch (err: unknown) {
       const rawMessage = err instanceof Error ? err.message : String(err);
-      let friendly = 'Shyam Jr ran into a connection error. Please try again.';
+      let friendly = 'Shyam Jr ran into a temporary error. Please try again.';
       let status = 500;
 
-      if (rawMessage.includes('API_KEY_INVALID') || rawMessage.includes('PERMISSION_DENIED') || rawMessage.includes('403')) {
+      if (
+        rawMessage.includes('API_KEY_INVALID') ||
+        rawMessage.includes('PERMISSION_DENIED') ||
+        rawMessage.includes('403')
+      ) {
         status = 403;
         friendly =
           'Your Gemini API key looks invalid or missing permissions. Please check Settings > Secrets.';
       } else if (rawMessage.includes('RESOURCE_EXHAUSTED') || rawMessage.includes('429')) {
         status = 429;
         friendly =
-          'Shyam Jr hit the rate limit for a moment. Wait a few seconds and try again, or check your API quota in Settings > Secrets.';
+          'Shyam Jr hit the API rate limit for a moment. Wait a few seconds and try again, or check your quota in Settings > Secrets.';
+      } else if (rawMessage.includes('503') || rawMessage.includes('UNAVAILABLE')) {
+        status = 503;
+        friendly =
+          'The AI service is momentarily busy. Please send your message again in a few seconds.';
+      } else if (rawMessage.includes('404') || rawMessage.includes('NOT_FOUND')) {
+        status = 404;
+        friendly = 'The AI model endpoint could not be reached. Please try again shortly.';
       }
 
       console.error('[Shyam Jr API error]', rawMessage);
@@ -434,7 +493,12 @@ async function startServer() {
     }
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  const distDir = path.resolve(__dirname, 'dist');
+  const shouldUseStatic =
+    process.env.NODE_ENV === 'production' ||
+    (process.env.K_SERVICE !== undefined && fs.existsSync(path.join(distDir, 'index.html')));
+
+  if (!shouldUseStatic) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -442,7 +506,6 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));

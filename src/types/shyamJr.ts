@@ -7,6 +7,7 @@ export interface ShyamJrChatMessage {
   canUndo?: boolean;
   undone?: boolean;
   isError?: boolean;
+  retryPrompt?: string;
 }
 
 export interface ShyamJrActionCall {
